@@ -61,7 +61,10 @@ namespace
             ++count;
         }
 
-        PackedFloat32Array finish (int& counted) { counted = count; return out; }
+        // Only what was written goes back (2026-12-08): main.gd pads it to the
+        // MultiMesh's size, which grows and shrinks in powers of two, instead of
+        // every frame clearing and sending the whole capacity.
+        PackedFloat32Array finish (int& counted) { counted = count; out.resize ((int64_t) count * 20); return out; }
     };
 
     /** A turn about the up axis that points local +x along a 2D angle. */
@@ -530,11 +533,16 @@ PackedByteArray ArpGame::paint_bytes (double dtIn, bool sparks)
     const np::Grid& g = view()->floor();
     const int cols = g.columns(), rows = g.rowCount();
     const size_t n = (size_t) cols * (size_t) rows * 4;
-    if (paint.size() != n) paint.assign (n, 0.0f);
+    if (paint.size() != n)
+    {
+        paint.assign (n, 0.0f);
+        paintRows.assign ((size_t) rows, 0);
+        paintOut.resize ((int64_t) n);
+        std::memset (paintOut.ptrw(), 0, n);
+    }
 
     const float dt = (float) dtIn;
     const float keep = std::exp (-dt / 0.55f);   // about a bar to fade out
-    for (auto& x : paint) x *= keep;
 
     auto splat = [&] (Vec2 p, np::Color c, float w)
     {
@@ -546,6 +554,7 @@ PackedByteArray ArpGame::paint_bytes (double dtIn, bool sparks)
             {
                 const int cc = c0 + dc, rr = r0 + dr;
                 if (cc < 0 || rr < 0 || cc >= cols || rr >= rows) continue;
+                paintRows[(size_t) rr] = 1;
                 const float k = w * (dc ? tx : 1.0f - tx) * (dr ? ty : 1.0f - ty);
                 float* q = &paint[((size_t) rr * (size_t) cols + (size_t) cc) * 4];
                 q[0] = std::min (q[0] + c.r * k, 2.0f);
@@ -561,10 +570,30 @@ PackedByteArray ArpGame::paint_bytes (double dtIn, bool sparks)
         for (const auto& p : view()->particleList())
             if (p.life > 0.0f) splat (p.pos, p.color, 0.5f * dt);
 
-    PackedByteArray out;
-    out.resize ((int64_t) (n * sizeof (float)));
-    std::memcpy (out.ptrw(), paint.data(), n * sizeof (float));
-    return out;
+    // One pass fades and converts, over only the rows that hold any light:
+    // shots light a screen or so round the ship and the rest of the level's
+    // 278 x 226 points stays dark and untouched (2026-12-08). Sent as RGBA8,
+    // 0-2 over 0-255: a quarter of a float texture's bytes, and the light is
+    // faint enough that the steps never show. What fades below the lowest
+    // step is set to zero, so a row goes dark and drops out.
+    uint8_t* o = paintOut.ptrw();
+    const size_t rowLength = (size_t) cols * 4;
+    for (int r = 0; r < rows; ++r)
+    {
+        if (! paintRows[(size_t) r]) continue;
+        bool lit = false;
+        float* p = &paint[(size_t) r * rowLength];
+        uint8_t* q = o + (size_t) r * rowLength;
+        for (size_t i = 0; i < rowLength; ++i)
+        {
+            float x = p[i] * keep;
+            if (x < 0.004f) x = 0.0f; else lit = true;
+            p[i] = x;
+            q[i] = (uint8_t) std::min (255.0f, x * 127.5f + 0.5f);
+        }
+        paintRows[(size_t) r] = lit ? 1 : 0;
+    }
+    return paintOut;
 }
 
 int ArpGame::floor_columns() const { return view()->floor().columns(); }

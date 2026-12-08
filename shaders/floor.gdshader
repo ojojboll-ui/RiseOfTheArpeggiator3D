@@ -121,7 +121,7 @@ void fragment() {
 		e += zone.rgb * dance * (0.14 + 0.12 * kick) * stage(l, 6.0);
 		// Light the shots leave behind.
 		vec4 p = texture(paint, (world.xz / wave_cell + 0.5) / wave_dims);
-		e += p.rgb * 0.55 * stage(l, 7.0);
+		e += p.rgb * 1.1 * stage(l, 7.0);   // the texture holds 0-2 as 0-1
 		// The strum: a glowing ring runs out from the ship on every chord.
 		for (int k = 0; k < 4; k++) {
 			float age = strum_rings[k].z;

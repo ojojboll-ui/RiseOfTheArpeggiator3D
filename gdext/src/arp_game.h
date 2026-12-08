@@ -130,6 +130,8 @@ private:
     float lastAngle = 0.0f, bank = 0.0f;
     mutable int lastCount = 0;
     std::vector<float> paint;
+    std::vector<uint8_t> paintRows;   // rows of the paint grid with any light in them
+    PackedByteArray paintOut;
 };
 
 } // namespace godot

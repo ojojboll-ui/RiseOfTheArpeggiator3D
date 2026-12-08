@@ -33,6 +33,8 @@ namespace np
             h.assign ((size_t) (cols * rows), 0.0f);
             v.assign ((size_t) (cols * rows), 0.0f);
             held.assign ((size_t) (cols * rows), 0);
+            moveLo.assign ((size_t) rows, cols); moveHi.assign ((size_t) rows, -1);
+            workLo.assign ((size_t) rows, cols); workHi.assign ((size_t) rows, -1);
         }
 
         /** Holds every point where `solid` says so still: waves stop at walls
@@ -63,6 +65,25 @@ namespace np
 
         void update (float dt)
         {
+            // Only the stretch of each row that moves, and two points round it,
+            // is worked (2026-12-08): the waves live round the action, and the
+            // rest of the level's 63 000 points lay still and took most of a
+            // frame's game time. A wave crosses one point a half step, two a
+            // frame, so two rows and two columns round whatever moved are
+            // worked. Points past the ends of a row's stretch that have settled
+            // below kStill are set exactly still.
+            for (int r = 0; r < rows; ++r)
+            {
+                int lo = cols, hi = -1;
+                for (int k = std::max (0, r - 2); k <= std::min (rows - 1, r + 2); ++k)
+                {
+                    lo = std::min (lo, moveLo[(size_t) k]);
+                    hi = std::max (hi, moveHi[(size_t) k]);
+                }
+                workLo[(size_t) r] = lo <= hi ? std::max (0, lo - 2) : cols;
+                workHi[(size_t) r] = lo <= hi ? std::min (cols - 1, hi + 2) : -1;
+            }
+
             // Two half steps keep the stiff springs stable at 60 Hz.
             for (int pass = 0; pass < 2; ++pass)
             {
@@ -70,25 +91,53 @@ namespace np
                 const float damp = std::pow (0.04f, step);
 
                 for (int r = 1; r < rows - 1; ++r)
-                    for (int c = 1; c < cols - 1; ++c)
-                    {
-                        const size_t i = index (c, r);
-                        const float around = h[i - 1] + h[i + 1] + h[i - (size_t) cols] + h[i + (size_t) cols] - 4.0f * h[i];
-                        v[i] += (around * kStiff - h[i] * kAnchor) * step;
-                    }
-
-                for (size_t i = 0; i < h.size(); ++i)
                 {
-                    if (held[i]) { h[i] = v[i] = 0.0f; continue; }
-                    v[i] *= damp;
-                    h[i] += v[i] * step;
+                    const int c0 = std::max (1, workLo[(size_t) r]), c1 = std::min (cols - 2, workHi[(size_t) r]);
+                    const size_t row = index (0, r);
+                    float* vr = &v[row];
+                    const float* hr = &h[row];
+                    const float* up = hr - cols;
+                    const float* down = hr + cols;
+                    for (int c = c0; c <= c1; ++c)
+                    {
+                        const float around = hr[c - 1] + hr[c + 1] + up[c] + down[c] - 4.0f * hr[c];
+                        vr[c] += (around * kStiff - hr[c] * kAnchor) * step;
+                    }
+                }
+
+                for (int r = 0; r < rows; ++r)
+                {
+                    const size_t row = index (0, r);
+                    for (int c = workLo[(size_t) r]; c <= workHi[(size_t) r]; ++c)
+                    {
+                        const size_t i = row + (size_t) c;
+                        if (held[i]) { h[i] = v[i] = 0.0f; continue; }
+                        v[i] *= damp;
+                        h[i] += v[i] * step;
+                    }
                 }
 
                 // The rim is held.
                 for (int c = 0; c < cols; ++c) { h[index (c, 0)] = h[index (c, rows - 1)] = 0.0f; }
                 for (int r = 0; r < rows; ++r) { h[index (0, r)] = h[index (cols - 1, r)] = 0.0f; }
             }
+
+            for (int r = 0; r < rows; ++r)
+            {
+                const size_t row = index (0, r);
+                int lo = cols, hi = -1;
+                for (int c = workLo[(size_t) r]; c <= workHi[(size_t) r]; ++c)
+                {
+                    const size_t i = row + (size_t) c;
+                    if (std::abs (h[i]) > kStill || std::abs (v[i]) > kStill) { lo = std::min (lo, c); hi = c; }
+                }
+                for (int c = workLo[(size_t) r]; c <= workHi[(size_t) r]; ++c)
+                    if (c < lo || c > hi) h[row + (size_t) c] = v[row + (size_t) c] = 0.0f;
+                moveLo[(size_t) r] = lo;
+                moveHi[(size_t) r] = hi;
+            }
         }
+
 
         /** The floor's height under a point, bilinear; positive is up. */
         float heightAt (Vec2 p) const
@@ -127,16 +176,24 @@ namespace np
             const int r1 = std::min (rows - 2, (int) ((centre.y + radius - y0) / dy) + 1);
 
             for (int r = r0; r <= r1; ++r)
+            {
+                moveLo[(size_t) r] = std::min (moveLo[(size_t) r], c0);
+                moveHi[(size_t) r] = std::max (moveHi[(size_t) r], c1);
                 for (int c = c0; c <= c1; ++c)
                 {
                     const Vec2 d = Vec2 { x0 + (float) c * dx, y0 + (float) r * dy } - centre;
                     const float dist = d.length();
                     if (dist < radius) f (index (c, r), dist);
                 }
+            }
         }
+
+        static constexpr float kStill = 1.0e-3f;   // units; a hundred-thousandth of a metre
 
         std::vector<float> h, v;
         std::vector<std::uint8_t> held;
+        std::vector<int> moveLo, moveHi;   // per row: the columns that move (lo > hi: none)
+        std::vector<int> workLo, workHi;   // per row: the columns worked this frame
         int cols = 0, rows = 0;
         float x0 = 0, y0 = 0, dx = 1, dy = 1;
     };

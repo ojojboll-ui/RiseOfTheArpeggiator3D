@@ -1073,10 +1073,15 @@ namespace np
         for (const auto& e : enemies)
             if (e.alive && e.kind == EnemyKind::well && e.spawn <= 0.0f && wellCount < 4) wellPos[wellCount++] = e.pos;
 
+        // Nearly every spark has the same drag: its two powers are worked out
+        // once per drag value, not twice per spark (2026-12-08).
+        float lastDrag = -1.0f, dragVel = 1.0f, dragUp = 1.0f;
+
         for (auto& p : particles)
         {
             p.life -= dt;
-            p.vel *= std::pow (p.drag, step);
+            if (p.drag != lastDrag) { lastDrag = p.drag; dragVel = std::pow (p.drag, step); dragUp = std::pow (p.drag, step * 0.5f); }
+            p.vel *= dragVel;
 
             for (int w = 0; w < wellCount; ++w)
             {
@@ -1091,7 +1096,7 @@ namespace np
 
             // Up and down: gravity, a bounce off the floor that keeps 40%.
             p.vz -= kSparkGravity * dt;
-            p.vz *= std::pow (p.drag, step * 0.5f);
+            p.vz *= dragUp;
             p.z += p.vz * dt;
             if (p.z < 0.0f) { p.z = -p.z * 0.4f; p.vz = std::abs (p.vz) * 0.4f; }
 

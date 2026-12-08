@@ -100,7 +100,7 @@ zonepreview ..\..\out` renders each song through its sections.
 
 The game takes flags after `--`: `--demo` (the autopilot plays), `--level N`,
 `--difficulty easy|normal|hard`, `--seconds T`, `--shots DIR --every S`
-(screenshots), `--wav PATH`, `--reckless`, `--slowtest`, `--counts`, `--lookexit`, `--pickup`, `--oldlook`, `--look N` (hold the picture at stage N). `snap.sh` wraps them.
+(screenshots), `--wav PATH`, `--reckless`, `--slowtest`, `--counts`, `--lookexit`, `--pickup`, `--oldlook`, `--look N` (hold the picture at stage N), `--perf` (where a frame's time goes, every two seconds). `snap.sh` wraps them; `perf.sh [seconds] [flags]` runs the autopilot uncapped with `--perf` and averages the timings.
 
 ## Layout
 

@@ -67,6 +67,7 @@ var postfx_mat: ShaderMaterial
 var view3d: SubViewport        # the 3D world renders here...
 var trail_vp: SubViewport      # ...then through the trail feedback, then to the screen
 var trail_mat: ShaderMaterial
+var trail_on := true             # the trail viewport is drawing (only in slow motion)
 
 # The level's scene, rebuilt for every level.
 var level_root: Node3D
@@ -108,6 +109,10 @@ var shots_dir := ""
 var shot_every := 10.0
 var next_shot := 0.0
 var shot_index := 0
+var forced_look := -1.0          # --look N: hold the picture at stage N
+# --perf: where a frame's time goes, printed every two seconds.
+var perf := {}
+var perf_frames := 0
 var wav_path := ""
 
 const BEST_PATH := "user://best.json"
@@ -155,11 +160,17 @@ func _parse_args() -> void:
 			"--shots": shots_dir = value; i += 1
 			"--every": shot_every = float(value); i += 1
 			"--wav": wav_path = value; i += 1
+			"--look": forced_look = float(value); i += 1
 		i += 1
 
 
+## Read every frame in places, so the arguments are looked up once.
+var _args := PackedStringArray()
 func _flag(name: String) -> bool:
-	return OS.get_cmdline_user_args().has(name)
+	if _args.is_empty():
+		_args = OS.get_cmdline_user_args()
+		_args.append("")   # never empty again, even with no arguments
+	return _args.has(name)
 
 
 #==============================================================================
@@ -209,6 +220,7 @@ func _build_scene() -> void:
 	view3d.msaa_3d = Viewport.MSAA_2X
 	view3d.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	view3d.size = get_window().size
+	RenderingServer.viewport_set_measure_render_time(view3d.get_viewport_rid(), true)
 	add_child(view3d)
 	camera = Camera3D.new()
 	camera.fov = 46.0
@@ -293,12 +305,16 @@ func _build_level() -> void:
 	# Floor: a fine plane the floor shader lifts with the hills and waves.
 	var plane := PlaneMesh.new()
 	plane.size = map
-	plane.subdivide_width = int(map.x / 0.25)
-	plane.subdivide_depth = int(map.y / 0.25)
 	floor_mat = ShaderMaterial.new()
 	floor_mat.shader = load("res://shaders/floor.gdshader")
 	var wc := game.floor_columns()
 	var wr := game.floor_rows()
+	if _flag("--perf"): print("floor grid %d x %d" % [wc, wr])
+	# One vertex per wave point (2026-12-08; was every 0.25 m, 2.5 times the
+	# triangles for nothing: the waves are bilinear between their points and
+	# the hills' cells are two of these across).
+	plane.subdivide_width = wc - 2
+	plane.subdivide_depth = wr - 2
 	wave_img = Image.create_from_data(wc, wr, false, Image.FORMAT_RF, game.floor_bytes())
 	wave_tex = ImageTexture.create_from_image(wave_img)
 	floor_mat.set_shader_parameter("waves", wave_tex)
@@ -316,7 +332,7 @@ func _build_level() -> void:
 	floor_mat.set_shader_parameter("info", ImageTexture.create_from_image(info))
 	floor_mat.set_shader_parameter("info_dims", Vector2(ic, ir))
 	floor_mat.set_shader_parameter("info_cell", map.x / ic)
-	paint_img = Image.create_from_data(wc, wr, false, Image.FORMAT_RGBAF, game.paint_bytes(0.0, false))
+	paint_img = Image.create_from_data(wc, wr, false, Image.FORMAT_RGBA8, game.paint_bytes(0.0, false))
 	paint_tex = ImageTexture.create_from_image(paint_img)
 	floor_mat.set_shader_parameter("paint", paint_tex)
 	var floor_node := MeshInstance3D.new()
@@ -445,7 +461,7 @@ func _multimesh(mesh: Mesh, mat: Material, cap: int, shadows := true) -> MultiMe
 	mm.use_colors = true
 	mm.use_custom_data = true
 	mm.mesh = mesh
-	mm.instance_count = cap
+	mm.instance_count = 32   # grows with what there is (_fill), up to cap
 	mm.visible_instance_count = 0
 	var node := MultiMeshInstance3D.new()
 	node.multimesh = mm
@@ -491,6 +507,7 @@ func _input(event: InputEvent) -> void:
 
 
 func _process(delta: float) -> void:
+	var t0 := Time.get_ticks_usec()
 	clock += delta
 	pad.poll()
 
@@ -499,7 +516,12 @@ func _process(delta: float) -> void:
 		Screen.GAME: _play(delta)
 		Screen.PAUSED: _paused()
 
+	var t1 := Time.get_ticks_usec()
 	_draw_world(delta)
+	if _flag("--perf"):
+		_perf_add("logic", t1 - t0)
+		_perf_add("draw", Time.get_ticks_usec() - t1)
+		_perf_report()
 	pad.end_frame()
 
 	if shots_dir != "" and clock >= next_shot:
@@ -568,7 +590,9 @@ func _play(delta: float) -> void:
 	if _flag("--pickup") and Engine.get_process_frames() % 240 == 0:
 		game.drop_pickup_for_test(int(Engine.get_process_frames() / 240) % 2)
 	var c := pad.controls(_mouse_aim())
+	var ts := Time.get_ticks_usec()
 	game.step(delta, c.move, c.aim, c.fire, c.bomb, c.slow)
+	if _flag("--perf"): _perf_add("step", Time.get_ticks_usec() - ts)
 	if game.take_died():
 		pad.rumble(1.0, 0.6, 0.5)
 	if game.take_bombed():
@@ -624,7 +648,9 @@ func _mouse_aim() -> Vector2:
 # Drawing
 
 func _draw_world(delta: float) -> void:
+	var th := Time.get_ticks_usec()
 	var d := game.hud()
+	if _flag("--perf"): _perf_add("hud-dict", Time.get_ticks_usec() - th)
 	var playing := screen != Screen.MENU and game.is_running()
 	d.towers = game.tower_states()
 
@@ -637,9 +663,8 @@ func _draw_world(delta: float) -> void:
 	var want_look: float = float(d.layer) * 8.0 / max(1.0, float(d.max_layer)) if playing else (MENU_LOOK if old_look else MENU_LOOK_NEW)
 	if not old_look:
 		want_look = round(want_look)   # the new look's stages are whole layers
-	var forced := OS.get_cmdline_user_args().find("--look")
-	if forced >= 0 and forced + 1 < OS.get_cmdline_user_args().size():
-		want_look = float(OS.get_cmdline_user_args()[forced + 1])
+	if forced_look >= 0.0:
+		want_look = forced_look
 	if playing and want_look < look_to:
 		power_cut = 0.7   # a layer lost: the lights stutter like a power cut
 	if not playing:
@@ -695,14 +720,20 @@ func _draw_world(delta: float) -> void:
 	RenderingServer.global_shader_parameter_set("look_power", power)
 	d.gate = game.gate_state()
 
+	var tw := Time.get_ticks_usec()
 	# Floor waves.
 	wave_img.set_data(game.floor_columns(), game.floor_rows(), false, Image.FORMAT_RF, game.floor_bytes())
 	wave_tex.update(wave_img)
 	floor_mat.set_shader_parameter("kick", d.kick)
 	# Light the shots leave, and the beat the dance floor changes on.
 	if not old_look:
-		paint_img.set_data(game.floor_columns(), game.floor_rows(), false, Image.FORMAT_RGBAF, game.paint_bytes(delta, false))
-		paint_tex.update(paint_img)
+		if look >= 6.5:   # only the clap and up draw it: no upload before (2026-12-08)
+			var tp := Time.get_ticks_usec()
+			var bytes := game.paint_bytes(delta, false)
+			if _flag("--perf"): _perf_add("paint-c++", Time.get_ticks_usec() - tp)
+			paint_img.set_data(game.floor_columns(), game.floor_rows(), false, Image.FORMAT_RGBA8, bytes)
+			paint_tex.update(paint_img)
+			if _flag("--perf"): _perf_add("paint-all", Time.get_ticks_usec() - tp)
 		if float(d.kick) > last_kick + 0.3:
 			beat_count += 1.0
 			beat_time = 0.0
@@ -723,7 +754,9 @@ func _draw_world(delta: float) -> void:
 		last_kick = float(d.kick)
 		floor_mat.set_shader_parameter("beat", beat_count)
 		floor_mat.set_shader_parameter("ship", game.ship_position())
+	if _flag("--perf"): _perf_add("floor-tex", Time.get_ticks_usec() - tw)
 
+	var ti := Time.get_ticks_usec()
 	# Instances.
 	for k in enemy_mm.size():
 		_fill(enemy_mm[k], game.enemy_buffer(k, ENEMY_CAP))
@@ -735,6 +768,7 @@ func _draw_world(delta: float) -> void:
 	_fill(pickup_mm, game.pickup_buffer(PICKUP_CAP))
 	_fill(pickup_ring_mm, game.pickup_ring_buffer(PICKUP_CAP * 2))
 	_fill(ring_mm, game.ring_buffer(RING_CAP))
+	if _flag("--perf"): _perf_add("instances", Time.get_ticks_usec() - ti)
 
 	# The ship, in the colour of the chord being played round its outline.
 	ship.visible = playing and game.ship_visible()
@@ -818,7 +852,19 @@ func _draw_world(delta: float) -> void:
 	if view3d.size != px:
 		view3d.size = px
 		trail_vp.size = px
-	trail_mat.set_shader_parameter("keep", slow_a * pow(0.85, delta * 60.0))
+	# Outside slow motion there is no trail, so the feedback viewport (a
+	# full-screen pass and a screen copy) is switched off and the 3D view goes
+	# straight to the screen (2026-12-08). Its first frame back keeps nothing,
+	# so what it held from the last slow motion never shows.
+	var want_trail := slow_a > 0.001
+	var keep := slow_a * pow(0.85, delta * 60.0)
+	if want_trail != trail_on:
+		trail_on = want_trail
+		trail_vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS if trail_on else SubViewport.UPDATE_DISABLED
+		postfx_mat.set_shader_parameter("scene", trail_vp.get_texture() if trail_on else view3d.get_texture())
+		if trail_on:
+			keep = 0.0
+	trail_mat.set_shader_parameter("keep", keep)
 	postfx_mat.set_shader_parameter("centre", camera.unproject_position(game.ship_position()) / Vector2(view3d.size))
 	postfx_mat.set_shader_parameter("amount", slow_a)
 	hud.view_size = Vector2(view3d.size)
@@ -834,9 +880,19 @@ func _draw_world(delta: float) -> void:
 	hud.queue_redraw()
 
 
+## The game sends only the instances there are; the MultiMesh is sized in
+## powers of two, growing at once and shrinking when four times too big, so
+## a frame uploads about what it draws and seldom reallocates (2026-12-08).
 func _fill(mm: MultiMesh, buffer: PackedFloat32Array) -> void:
+	var n := game.last_count()
+	var size := 32
+	while size < n:
+		size *= 2
+	if size > mm.instance_count or size * 4 <= mm.instance_count:
+		mm.instance_count = size
+	buffer.resize(mm.instance_count * 20)
 	mm.buffer = buffer
-	mm.visible_instance_count = game.last_count()
+	mm.visible_instance_count = n
 
 
 #==============================================================================
@@ -868,3 +924,24 @@ func _load_best() -> void:
 func _save_best() -> void:
 	var f := FileAccess.open(BEST_PATH, FileAccess.WRITE)
 	f.store_string(JSON.stringify(best))
+
+
+func _perf_add(key: String, usec: int) -> void:
+	perf[key] = perf.get(key, 0) + usec
+
+
+func _perf_report() -> void:
+	perf_frames += 1
+	if perf_frames < 120:
+		return
+	var vp := view3d.get_viewport_rid()
+	var line := "perf fps %d" % Engine.get_frames_per_second()
+	for k in perf:
+		line += "  %s %.2f ms" % [k, perf[k] / 1000.0 / perf_frames]
+	line += "  cpu-render %.2f ms  gpu %.2f ms  draws %d  prims %d" % [RenderingServer.viewport_get_measured_render_time_cpu(vp),
+		RenderingServer.viewport_get_measured_render_time_gpu(vp),
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_DRAW_CALLS_IN_FRAME),
+		RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_TOTAL_PRIMITIVES_IN_FRAME)]
+	print(line)
+	perf.clear()
+	perf_frames = 0
